@@ -317,6 +317,9 @@ export class Player {
     const ta = this.audioClock();
     if (!this._sm) { this._sm = { t: ta, n: now }; return ta; }
     const pred = this._sm.t + ((now - this._sm.n) / 1000) * this.rate;
+    // ses saati durduysa (ör. çıkış aygıtı değişti) oynatma kafası performans saatiyle devam etsin
+    const ct = this.audioCtx?.currentTime;
+    if (ct !== this._lastCt) { this._lastCt = ct; this._lastCtAt = now; } else if (now - (this._lastCtAt ?? now) > 250) { this._sm = { t: pred, n: now }; return pred; }
     const err = ta - pred;
     const t = Math.abs(err) > 0.12 ? ta : pred + err * 0.05;
     this._sm = { t, n: now };
@@ -331,11 +334,14 @@ export class Player {
       return false;
     }
     const c = I.clip, speed = c.speed * timing.speed;
-    const end = Math.min(t + 2, timing.to, this.endTime());
     const local = Math.max(c.start, timing.local);
     const g = audioGain(c, local) * I.gain * (store.project.master ?? 1);
     e.gain.gain.setTargetAtTime(g, ac.currentTime, 0.015);
     this.applyAfx(e, c.afx);
+    // Blok halinde zamanla: her karede minik düğüm eklemek sınırlarda tık/boşluk riski ve gereksiz yük demek.
+    // Önde 0,75 sn'den az kaldığında ~3 sn'lik yeni blok (parça sınırlarında bölünerek) eklenir.
+    if (e.scheduledUntil != null && e.scheduledUntil - t > 0.75 && !e.pendingChunk) return true;
+    const end = Math.min(t + 3, timing.to, this.endTime());
     let cursor = Math.max(t, timing.from, e.scheduledUntil ?? t);
     while (cursor < end - 1e-7) {
       // Geç çözülen parçayı güncel örnekten başlat.

@@ -1359,6 +1359,11 @@ inspector.pickColor = (cb) => {
   window.addEventListener('keydown', onKey, true);
 };
 
+// Ses motorunu ilk etkileşimde hazırla: ilk oynatmada ses aygıtının açılmasını (~0,35 sn) beklemeyelim
+const warmAudio = () => { player.ensureAudio(); window.removeEventListener('pointerdown', warmAudio, true); window.removeEventListener('keydown', warmAudio, true); };
+window.addEventListener('pointerdown', warmAudio, true);
+window.addEventListener('keydown', warmAudio, true);
+
 // GPU sıfırlanırsa (sürücü zaman aşımı, uykudan dönüş) GPU tuvallerinin içeriği silinir: yeniden çiz
 for (const c of [$('#programCanvas'), $('.tl-canvas'), $('.tl-ruler'), $('#scopeCanvas')]) {
   c?.addEventListener('contextrestored', () => { player.requestRender(); timeline.request(); scopes.update(true); });
