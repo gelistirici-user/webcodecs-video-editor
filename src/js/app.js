@@ -6,7 +6,7 @@ import { Inspector } from './inspector.js';
 import { Scopes } from './scopes.js';
 import { importItems, buildCache } from './media.js';
 import { exportVideo, codecSupport, estimateSize } from './exporter.js';
-import { pickMedia, pickSingleMedia, filesFromDrop, saveProject, openProjectFile, projectNameFromPath, isElectron, native } from './platform.js';
+import { pickMedia, pickSingleMedia, filesFromDrop, saveProject, openProjectFile, projectNameFromPath, isElectron, native, refreshMediaUrls } from './platform.js';
 import { TRANSITIONS, COLOR_PRESETS, ANIMATIONS, measureTextBox } from './compositor.js';
 import { animated, writeValue } from './keyframes.js';
 import { normalizeSelected, duckDialog, silenceDialog } from './tools.js';
@@ -948,7 +948,7 @@ async function checkRecovery() {
   const when = new Date(data.time).toLocaleString('tr-TR');
   const r = await confirmDialog('Kurtarma', `Kaydedilmemiş bir çalışma bulundu (${when}). Geri yüklensin mi?`, 'Geri yükle', false);
   if (r === 'ok') {
-    if (isElectron) for (const m of data.project.media) m.offline = !(m.path && (await native.exists(m.path)));
+    if (isElectron) { for (const m of data.project.media) m.offline = !(m.path && (await native.exists(m.path))); refreshMediaUrls(data.project); }
     else data.project.media.forEach((m) => { m.offline = true; });
     store.load(data.project, data.filePath);
     store.dirty = true;

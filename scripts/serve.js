@@ -9,6 +9,7 @@ function serveRange(req, res, file) {
   fs.stat(file, (err, st) => {
     if (err) { res.writeHead(404); return res.end('404'); }
     const type = types[path.extname(file).toLowerCase()] || 'application/octet-stream';
+    res.setHeader('Access-Control-Allow-Origin', '*');
     const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
     if (!m) { res.writeHead(200, { 'Content-Type': type, 'Content-Length': st.size, 'Accept-Ranges': 'bytes' }); return fs.createReadStream(file).pipe(res); }
     const start = m[1] ? +m[1] : st.size - +m[2];

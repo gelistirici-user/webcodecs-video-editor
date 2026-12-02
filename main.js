@@ -32,7 +32,65 @@ async function serveApp(request) {
   } catch { return new Response('Bulunamadı', { status: 404 }); }
 }
 
+// ---------- yerel medya sunucusu (HTTP) ----------
+// Chromium'un medya yükleyicisi özel protokolde (media://) konumlamada takılabiliyor (ölçüm: 24 denemede 5 başarı);
+// HTTP'de 24'te 23. Sunucu yalnızca 127.0.0.1'e bağlanır, her açılışta rastgele port + gizli anahtar kullanır
+// ve yalnızca medya uzantılarını sunar. Birden çok port: HTTP/1.1'in host:port başına 6 bağlantı sınırına takılmamak için.
+const http = require('http');
+const crypto = require('crypto');
+const MEDIA_TOKEN = crypto.randomBytes(16).toString('hex');
+const mediaPorts = [];
+
+function handleHttpMedia(req, res) {
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Range', 'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges' };
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  const parts = req.url.split('?')[0].split('/'); // ['', 'm', token, ...yol]
+  if (parts[1] !== 'm' || parts[2] !== MEDIA_TOKEN) { res.writeHead(403, cors); return res.end(); }
+  let filePath;
+  try { filePath = decodeURIComponent(parts.slice(3).join('/')); } catch { res.writeHead(400, cors); return res.end(); }
+  const type = MIME[path.extname(filePath).toLowerCase()];
+  if (!type) { res.writeHead(403, cors); return res.end(); }
+  fs.stat(filePath, (err, st) => {
+    if (err || !st.isFile()) { res.writeHead(404, cors); return res.end(); }
+    const headers = { ...cors, 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' };
+    const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+    let start = 0, end = st.size - 1, status = 200;
+    if (m) {
+      if (m[1]) {
+        start = +m[1];
+        if (m[2]) end = Math.min(+m[2], st.size - 1);
+        // Konumlama istekleri (başlangıç > 0, ucu açık) 4 MB ile sınırlı: yanıt hemen biter ve bağlantı serbest kalır.
+        // Aksi halde her konumlama asılı bir yanıt bırakıyor, host:port başına 6 bağlantı dolunca konumlamalar saniyelerce bekliyordu.
+        // İlk istek (0'dan) tam kalır: moov kutusu sonda olan MP4'leri Chromium ancak böyle açabiliyor.
+        else if (start > 0) end = Math.min(st.size - 1, start + CHUNK - 1);
+      } else if (m[2]) start = Math.max(0, st.size - +m[2]);
+      if (start > end || start >= st.size) { res.writeHead(416, { ...headers, 'Content-Range': `bytes */${st.size}` }); return res.end(); }
+      status = 206;
+      headers['Content-Range'] = `bytes ${start}-${end}/${st.size}`;
+    }
+    headers['Content-Length'] = String(end - start + 1);
+    res.writeHead(status, headers);
+    if (req.method === 'HEAD') return res.end();
+    const rs = fs.createReadStream(filePath, { start, end });
+    if (TRACE) { const t0 = Date.now(); console.log(`[http] AÇ ${req.socket.localPort} ${start}-${end}`); res.on('close', () => console.log(`[http] KAPA ${req.socket.localPort} ${start}-${end} ${Date.now() - t0}ms`)); }
+    rs.pipe(res);
+    res.on('close', () => rs.destroy());
+    rs.on('error', () => res.destroy());
+  });
+}
+
+function startMediaServers(n = 12) {
+  return Promise.all(Array.from({ length: n }, () => new Promise((resolve) => {
+    const srv = http.createServer(handleHttpMedia);
+    srv.keepAliveTimeout = 4000;
+    srv.on('error', () => resolve());
+    srv.listen(0, '127.0.0.1', () => { mediaPorts.push(srv.address().port); resolve(); });
+  })));
+}
+ipcMain.on('media:info', (e) => { e.returnValue = mediaPorts.length ? { token: MEDIA_TOKEN, ports: mediaPorts } : null; });
+
 const CHUNK = 4 * 1024 * 1024;
+const TRACE = !!process.env.KURGU_TRACE_MEDIA;
 function serveMedia(request) {
   const url = new URL(request.url);
   const filePath = decodeURIComponent(url.pathname.slice(1));
@@ -53,7 +111,10 @@ function serveMedia(request) {
     if (start > end || start >= stat.size) {
       return new Response(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${stat.size}` } });
     }
-    const stream = Readable.toWeb(fs.createReadStream(filePath, { start, end }));
+    const rs = fs.createReadStream(filePath, { start, end });
+    if (TRACE) console.log(`[media] AÇ ${url.host} ${start}-${end}`);
+    if (TRACE) { const t0 = Date.now(); let n = 0; rs.on('data', (d) => { n += d.length; }); rs.on('close', () => console.log(`[media] ${url.host} ${start}-${end} ${n}B ${Date.now() - t0}ms ${rs.destroyed && n < end - start + 1 ? 'iptal' : 'bitti'}`)); }
+    const stream = Readable.toWeb(rs);
     return new Response(stream, { status: 206, headers: { ...headers, 'Content-Length': String(end - start + 1), 'Content-Range': `bytes ${start}-${end}/${stat.size}` } });
   }
   return new Response(Readable.toWeb(fs.createReadStream(filePath)), { status: 200, headers: { ...headers, 'Content-Length': String(stat.size) } });
@@ -89,6 +150,8 @@ function createWindow() {
       app.quit();
     });
   }
+  // çökme tanılaması (ör. GPU / ağ servisi / renderer süreci)
+  win.webContents.on('render-process-gone', (_e, d) => console.error('[kurgu] renderer gitti:', d.reason, d.exitCode));
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type === 'keyDown' && input.key === 'F12') { win.webContents.toggleDevTools(); e.preventDefault(); }
   });
@@ -100,12 +163,14 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
-  protocol.handle('media', serveMedia);
+app.whenReady().then(async () => {
+  protocol.handle('media', serveMedia); // eski projeler / yedek
   protocol.handle('app', serveApp);
+  await startMediaServers();
   createWindow();
 });
 app.on('window-all-closed', () => app.quit());
+app.on('child-process-gone', (_e, d) => console.error('[kurgu] alt süreç gitti:', d.type, d.reason, d.exitCode, d.name || ''));
 
 // ---------- IPC ----------
 const mediaFilters = [

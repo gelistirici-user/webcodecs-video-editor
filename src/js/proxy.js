@@ -68,5 +68,8 @@ export function removeProxy(m) {
 // Proje açılırken: proxy dosyası silinmişse kaydı temizle
 export async function validateProxies() {
   if (!isElectron) { store.project.media.forEach((m) => { if (m.proxy && !m.proxy.path) delete m.proxy; }); return; }
-  for (const m of store.project.media) if (m.proxy?.path && !(await native.exists(m.proxy.path))) delete m.proxy;
+  for (const m of store.project.media) {
+    if (m.proxy?.path && !(await native.exists(m.proxy.path))) delete m.proxy;
+    else if (m.proxy?.path) m.proxy.url = pathToUrl(m.proxy.path); // sunucu adresi her açılışta değişir
+  }
 }

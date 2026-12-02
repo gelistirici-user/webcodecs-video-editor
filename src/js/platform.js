@@ -4,7 +4,22 @@ import { fileKind } from './utils.js';
 export const native = window.native || null;
 export const isElectron = !!native;
 
-export const pathToUrl = (p) => 'media://file/' + encodeURIComponent(p);
+// Yerel dosya adresi: yerel HTTP medya sunucusu (yoksa media:// yedeği)
+const MI = native?.mediaInfo || null;
+export const pathToUrl = (p, i = 0) => (MI ? `http://127.0.0.1:${MI.ports[i % MI.ports.length]}/m/${MI.token}/${encodeURIComponent(p)}` : 'media://file/' + encodeURIComponent(p));
+// Aynı adresi başka bir porta yönlendir (oynatıcı öğeleri bağlantı sınırını paylaşmasın)
+export function spreadUrl(url, i) {
+  if (MI && url.startsWith('http://127.0.0.1:')) return url.replace(/^http:\/\/127\.0\.0\.1:\d+\//, `http://127.0.0.1:${MI.ports[i % MI.ports.length]}/`);
+  if (url.startsWith('media://file/')) return url.replace('media://file/', `media://p${i}/`);
+  return url;
+}
+// Kayıtlı/yedeklenmiş projelerde adresleri bu oturumun sunucusuna göre yeniden kur
+export function refreshMediaUrls(project) {
+  for (const m of project.media || []) {
+    if (m.path) m.url = pathToUrl(m.path);
+    if (m.proxy?.path) m.proxy.url = pathToUrl(m.proxy.path);
+  }
+}
 const baseName = (p) => p.split(/[\\/]/).pop();
 
 function pickBrowserFiles(accept, multiple = true) {
@@ -81,6 +96,7 @@ export async function openProjectFile(path = null) {
     for (const m of project.media) {
       m.offline = !(m.path && (await native.exists(m.path)));
       if (m.path) m.url = pathToUrl(m.path);
+      if (m.proxy?.path) m.proxy.url = pathToUrl(m.proxy.path);
     }
     return { project, path: p };
   }

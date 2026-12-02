@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('native', {
   isElectron: true,
+  mediaInfo: ipcRenderer.sendSync('media:info'),
   openMedia: () => ipcRenderer.invoke('dialog:openMedia'),
   openProject: () => ipcRenderer.invoke('dialog:openProject'),
   saveProjectDialog: (s) => ipcRenderer.invoke('dialog:saveProject', s),
