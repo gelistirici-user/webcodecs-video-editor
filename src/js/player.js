@@ -6,6 +6,7 @@ import { buildChain, ensureWorklet, afxActive } from './audiofx.js';
 import { previewUrl } from './proxy.js';
 import { spreadUrl } from './platform.js';
 import { isRemapped, speedAt, srcTimeAt, srcSpan, bakeClipAudio, decodeSegment, WindowSource } from './timemap.js';
+import { AudioCache, AUDIO_CHUNK } from './audiocache.js';
 
 const LOOKAHEAD = 1.5;
 
@@ -26,8 +27,23 @@ export class Player {
     this._renderQueued = false;
     this.onFrame = null;
     this.quality = 1; // önizleme çözünürlük çarpanı
-    store.on('change', () => this.requestRender());
-    store.on('playhead', () => { if (!this.playing) this.requestRender(); });
+    this.audioCache = new AudioCache();
+    this.audioCache.onFailure = (url) => {
+      for (const [key, e] of this.pool) if (e.decoded && e.url === url) this.release(key);
+      this.requestRender();
+    };
+    store.on('change', (d) => {
+      // canlı düzenlemeler (ör. ses seviyesi sürükleme) zamanlamayı değiştirmez: her karede sıfırlama cızırtı yapar
+      if (d?.live) { this.requestRender(); return; }
+      this._prefetchAt = null;
+      this.resetDecoded();
+      if (this.playing) this.resetClock(store.playhead);
+      this.requestRender();
+    });
+    store.on('playhead', () => {
+      if (this.playing && !this._advancing) { this.resetDecoded(); this.resetClock(store.playhead); }
+      if (!this.playing) this.requestRender();
+    });
     store.on('media-cache', () => this.requestRender());
     store.on('proxy', () => { for (const k of [...this.pool.keys()]) this.release(k); this.dropSpares(); this.requestRender(); });
   }
@@ -51,10 +67,10 @@ export class Player {
   connectAudio(entry) {
     if (!this.audioCtx || entry.gain) return;
     try {
-      entry.src = this.audioCtx.createMediaElementSource(entry.el);
+      if (entry.el) entry.src = this.audioCtx.createMediaElementSource(entry.el);
       entry.gain = this.audioCtx.createGain();
       entry.fxIn = this.audioCtx.createGain();
-      entry.src.connect(entry.fxIn);
+      entry.src?.connect(entry.fxIn);
       entry.fxIn.connect(entry.gain).connect(this.master);
       entry.afxKey = '';
     } catch { /* bağlanamadı: öğe sesi doğrudan çalar */ }
@@ -68,7 +84,7 @@ export class Player {
     entry.afxKey = key;
     const ac = this.audioCtx;
     const rebuild = (ok) => {
-      if (entry.afxKey !== key) return;
+      if (entry.disposed || entry.afxKey !== key) return;
       try { entry.fxIn.disconnect(); } catch { /* */ }
       if (entry.chain) { try { entry.chain.output.disconnect(); } catch { /* */ } }
       entry.chain = null;
@@ -93,12 +109,18 @@ export class Player {
 
   mediaMap() { return new Map(store.project.media.map((m) => [m.id, m])); }
 
-  getEntry(key, kind, media, target = null) {
+  getEntry(key, kind, media, target = null, decoded = false) {
     let e = this.pool.get(key);
-    const url = previewUrl(media);
-    if (e && e.url === url && e.kind === kind) return e;
+    const url = decoded ? media.url : previewUrl(media);
+    if (e && e.url === url && e.kind === kind && !!e.decoded === decoded) return e;
     if (e) this.release(key);
     if (media.offline || !url) return null;
+    if (decoded) {
+      e = { kind, mediaId: media.id, url, decoded: true, gain: null, nodes: new Set(), scheduledUntil: null };
+      this.pool.set(key, e);
+      this.connectAudio(e);
+      return e;
+    }
     // Sıcak yedek öğe: aynı dosyayı zaten açmış, çoğu zaman tam bu konumda (ör. bölmeden sonra sol parçanınki).
     // Yeni öğe açmak yükleme + konumlama demek (~0,3–1,5 sn ses boşluğu).
     let bi = -1, bd = Infinity;
@@ -131,9 +153,12 @@ export class Player {
   }
 
   destroyEntry(e) {
-    try { e.el.pause(); e.el.removeAttribute('src'); e.el.load(); } catch { /* */ }
+    e.disposed = true;
+    try { e.el?.pause(); e.el?.removeAttribute('src'); e.el?.load(); } catch { /* */ }
+    this.stopDecoded(e);
     this.stopBaked(e);
     e.rev?.dispose();
+    try { e.src?.disconnect(); e.fxIn?.disconnect(); e.chain?.output.disconnect(); } catch { /* */ }
     try { e.gain?.disconnect(); } catch { /* */ }
   }
 
@@ -148,6 +173,7 @@ export class Player {
   park(id) {
     const e = this.pool.get(id);
     if (!e) return;
+    if (e.decoded) { this.release(id); return; }
     this.pool.delete(id);
     try { e.el.pause(); } catch { /* */ }
     this.stopBaked(e);
@@ -192,12 +218,166 @@ export class Player {
     for (const [I, m] of want) {
       const c = I.clip;
       const target = srcTimeAt(c, Math.max(c.start, Math.min(I.t, c.start + c.duration)), m);
-      const e = this.getEntry(I.key, I.kind, m, target);
+      const decoded = I.kind === 'audio' && !isRemapped(c) && !this.audioCache.failed.has(m.url);
+      const e = this.getEntry(I.key, I.kind, m, target, decoded);
       if (!e) continue;
       // yaklaşan klipleri giriş karesinde beklet
-      if (!I.active && e.el.paused && e.el.readyState >= 1 && !e.el.seeking && Math.abs(e.el.currentTime - target) > 0.05) e.el.currentTime = target;
+      if (!I.active && e.el?.paused && e.el.readyState >= 1 && !e.el.seeking && Math.abs(e.el.currentTime - target) > 0.05) e.el.currentTime = target;
     }
     return keep;
+  }
+
+  // İç sekansın yerel saatini ana zaman çizelgesine bağla.
+  audioTiming(I, t, m) {
+    let P = store.project, local = t, speed = 1, from = 0, to = Infinity;
+    for (const id of I.key.split('/').slice(0, -1)) {
+      const c = P.clips.find((c) => c.id === id);
+      if (!c || c.reverse || speed <= 0) return null;
+      from = Math.max(from, t + (c.start - local) / speed);
+      to = Math.min(to, t + (c.start + c.duration - local) / speed);
+      const s = speedAt(c, local);
+      local = isRemapped(c) ? srcTimeAt(c, local) : c.in + (local - c.start) * c.speed;
+      speed *= s;
+      P = seqView(P, c, 'audio');
+      if (!P) return null;
+    }
+    const c = I.clip;
+    if (!(speed > 0 && c.speed > 0)) return null;
+    from = Math.max(from, t + (c.start - local) / speed);
+    to = Math.min(to, t + (c.start + c.duration - local) / speed);
+    if (m.duration) to = Math.min(to, t + (c.start + (m.duration - c.in) / c.speed - local) / speed);
+    return { local, speed, from, to };
+  }
+
+  // Beklerken çevreyi, oynatmadan önce ilk saniyeyi çöz.
+  prefetchAudio(t, span = 1, around = false) {
+    const mm = this.mediaMap();
+    const from = around ? Math.max(0, t - span) : t;
+    const to = t + span;
+    let ready = true;
+    for (const I of collectInstances(store.project, from, to - from)) {
+      const c = I.clip, m = mm.get(c.mediaId);
+      if (I.kind !== 'audio' || isRemapped(c) || !m || m.offline || !m.url || (m.kind !== 'audio' && !m.hasAudio) || this.audioCache.failed.has(m.url)) continue;
+      const timing = this.audioTiming(I, t, m);
+      if (!timing) continue;
+      const a = Math.max(from, timing.from), b = Math.min(to, timing.to);
+      if (b <= a) continue;
+      const sa = srcTimeAt(c, timing.local + (a - t) * timing.speed, m);
+      const sb = srcTimeAt(c, timing.local + (b - t) * timing.speed, m);
+      this.audioCache.prefetch(m.url, sa, sb);
+      const first = Math.floor(sa / AUDIO_CHUNK), last = Math.max(first, Math.ceil(sb / AUDIO_CHUNK) - 1);
+      for (let idx = first; idx <= last; idx++) if (!this.audioCache.get(m.url, idx)) ready = false;
+    }
+    return ready;
+  }
+
+  prefetchPaused(t) {
+    if (this._prefetchAt === t) return;
+    const wait = 200 - (performance.now() - (this._prefetchTime ?? -Infinity));
+    if (wait > 0) {
+      if (!this._prefetchWait) this._prefetchWait = setTimeout(() => { this._prefetchWait = null; this.requestRender(); }, wait);
+      return;
+    }
+    this._prefetchAt = t;
+    this._prefetchTime = performance.now();
+    this.prefetchAudio(t, AUDIO_CHUNK, true);
+  }
+
+  stopDecoded(e) {
+    for (const node of e.nodes || []) {
+      try { node.stop(); } catch { /* */ }
+      try { node.disconnect(); } catch { /* */ }
+    }
+    e.nodes?.clear();
+    e.scheduledUntil = null;
+    e.pendingChunk = null;
+    e.audioVersion = (e.audioVersion || 0) + 1;
+  }
+
+  resetDecoded() {
+    for (const e of this.pool.values()) if (e.decoded) this.stopDecoded(e);
+  }
+
+  resetClock(t) {
+    this._t0 = t;
+    this._c0 = this.audioCtx?.currentTime ?? 0;
+    this._n0 = performance.now();
+    this._sm = null;
+  }
+
+  // Ses saati (zamanlama için kesin ama parça parça ilerler)
+  audioClock() {
+    const elapsed = this.audioCtx ? this.audioCtx.currentTime - this._c0 : (performance.now() - this._n0) / 1000;
+    return this._t0 + elapsed * this.rate;
+  }
+
+  // Oynatma kafası: performans saatiyle akıcı ilerler, ses saatine yavaşça kilitlenir (görüntü titremez)
+  clockTime() {
+    const now = performance.now();
+    const ta = this.audioClock();
+    if (!this._sm) { this._sm = { t: ta, n: now }; return ta; }
+    const pred = this._sm.t + ((now - this._sm.n) / 1000) * this.rate;
+    const err = ta - pred;
+    const t = Math.abs(err) > 0.12 ? ta : pred + err * 0.05;
+    this._sm = { t, n: now };
+    return t;
+  }
+
+  scheduleAudio(I, e, m, t) {
+    const ac = this.audioCtx;
+    const timing = this.audioTiming(I, t, m);
+    if (!ac || !e.fxIn || !timing || this.rate <= 0 || timing.to <= t || timing.from > t + LOOKAHEAD) {
+      this.stopDecoded(e);
+      return false;
+    }
+    const c = I.clip, speed = c.speed * timing.speed;
+    const end = Math.min(t + 2, timing.to, this.endTime());
+    const local = Math.max(c.start, timing.local);
+    const g = audioGain(c, local) * I.gain * (store.project.master ?? 1);
+    e.gain.gain.setTargetAtTime(g, ac.currentTime, 0.015);
+    this.applyAfx(e, c.afx);
+    let cursor = Math.max(t, timing.from, e.scheduledUntil ?? t);
+    while (cursor < end - 1e-7) {
+      // Geç çözülen parçayı güncel örnekten başlat.
+      cursor = Math.max(cursor, this.audioClock());
+      if (cursor >= end) break;
+      const source = srcTimeAt(c, timing.local + (cursor - t) * timing.speed, m);
+      const edge = Math.round(source / AUDIO_CHUNK) * AUDIO_CHUNK;
+      const src = Math.abs(source - edge) < 1e-9 ? edge : source;
+      const idx = Math.floor(src / AUDIO_CHUNK);
+      const chunk = this.audioCache.get(m.url, idx);
+      if (!chunk) {
+        this.audioCache.prefetch(m.url, src, srcTimeAt(c, timing.local + (end - t) * timing.speed, m));
+        if (e.pendingChunk !== idx) {
+          e.pendingChunk = idx;
+          const version = e.audioVersion;
+          this.audioCache.load(m.url, idx).then((loaded) => {
+            if (!loaded || e.audioVersion !== version || this.pool.get(I.key) !== e || !this.playing || this.rate <= 0) return;
+            e.pendingChunk = null;
+            const now = this.audioClock();
+            const next = collectInstances(store.project, now, LOOKAHEAD).find((x) => x.key === I.key);
+            if (next) this.scheduleAudio(next, e, m, now); else this.stopDecoded(e);
+          });
+        }
+        break;
+      }
+      const boundary = Math.min(end, cursor + ((idx + 1) * AUDIO_CHUNK - src) / speed);
+      const start = cursor + Math.max(0, chunk.startTime - src) / speed;
+      const stop = Math.min(boundary, cursor + (chunk.startTime + chunk.buffer.duration - src) / speed);
+      if (stop > start) {
+        const node = ac.createBufferSource();
+        node.buffer = chunk.buffer;
+        node.playbackRate.value = speed * this.rate;
+        node.connect(e.fxIn);
+        e.nodes.add(node);
+        node.onended = () => { e.nodes.delete(node); node.disconnect(); };
+        const offset = Math.max(0, src + (start - cursor) * speed - chunk.startTime);
+        node.start(this._c0 + (start - this._t0) / this.rate, offset, (stop - start) * speed);
+      }
+      e.scheduledUntil = boundary;
+      cursor = boundary;
+    }
+    return true;
   }
 
   // ---------- hız eşlemeli ses (rampa/ters) ----------
@@ -236,7 +416,7 @@ export class Player {
   requestRender() {
     if (this.playing || this._renderQueued) return;
     this._renderQueued = true;
-    requestAnimationFrame(() => { this._renderQueued = false; this.renderAt(store.playhead, false); });
+    requestAnimationFrame(() => { this._renderQueued = false; if (!this.playing) this.renderAt(store.playhead, false); });
   }
 
   resize(w, h) {
@@ -250,7 +430,7 @@ export class Player {
   watchdog() {
     const now = performance.now();
     for (const [key, e] of this.pool) {
-      if (!e.el.seeking || !e.seekT || now - e.seekT < 1200) continue;
+      if (!e.el?.seeking || !e.seekT || now - e.seekT < 1200) continue;
       e.reseeks = (e.reseeks || 0) + 1;
       if (e.reseeks > 2) { this.release(key); continue; }
       e.seekT = now;
@@ -268,12 +448,20 @@ export class Player {
     this.syncPool(insts, mm);
     const fps = P.settings.fps;
     const live = new Set();
+    if (!playing && !this._prerolling) this.prefetchPaused(t);
 
     for (const I of insts) {
       const c = I.clip;
       const e = this.pool.get(I.key);
-      if (!e || !I.active) continue;
+      if (!e) continue;
       const m = mm.get(c.mediaId);
+      if (e.decoded) {
+        if (playing && this.playing && this.rate > 0) {
+          if (this.scheduleAudio(I, e, m, t)) live.add(I.key);
+        } else this.stopDecoded(e);
+        continue;
+      }
+      if (!I.active) continue;
       live.add(I.key);
       if (I.kind === 'video') {
         if (c.reverse && playing) {
@@ -308,7 +496,7 @@ export class Player {
       }
     }
     // etkin olmayan öğeleri durdur
-    for (const [key, e] of this.pool) if (!live.has(key)) { if (!e.el.paused) e.el.pause(); this.stopBaked(e); }
+    for (const [key, e] of this.pool) if (!live.has(key)) { if (e.el && !e.el.paused) e.el.pause(); this.stopBaked(e); if (e.decoded) this.stopDecoded(e); }
 
     // Yeni yüklenen bir video henüz kare vermediyse siyah kare yerine önceki kareyi koru
     const waiting = layers.some((L) => {
@@ -434,44 +622,51 @@ export class Player {
   // ---------- taşıma ----------
   play(rate = 1) {
     this.ensureAudio();
+    this.resetDecoded();
     this.rate = rate;
     const end = this.endTime();
     if (rate > 0 && store.playhead >= end - EPS) store.setPlayhead(this.startTime());
-    if (this.playing) { this._t0 = store.playhead; this._n0 = performance.now(); return; }
+    if (this.playing) { this.resetClock(store.playhead); return; }
     this.playing = true;
-    this._t0 = store.playhead;
-    this._n0 = performance.now();
+    this.resetClock(store.playhead);
     store.emit('transport', true);
-    // ön hazırlık (preroll): etkin medya öğeleri doğru konuma gelip hazır olana kadar saati başlatma
-    const startAt = store.playhead;
+    // Ön hazırlık: ilk ses parçaları ve görüntü hazır olana kadar saati beklet.
     const tStart = performance.now();
-    const mm = this.mediaMap();
+    if (rate > 0) this.prefetchAudio(store.playhead);
     const go = () => {
       if (!this.playing) return;
+      const startAt = store.playhead;
+      const mm = this.mediaMap();
       this._prerolling = true;
       try { this.renderAt(startAt, false); } finally { this._prerolling = false; }
-      const ready = collectInstances(store.project, startAt, 0).filter((I) => I.active).every((I) => {
+      const audioReady = this.rate <= 0 || this.prefetchAudio(startAt);
+      // görüntü en fazla 0,3 sn beklenir (o sırada son kare ekranda kalır); ses hazır olmadan saat başlamaz
+      const videoWaitOver = performance.now() - tStart > 300;
+      const ready = audioReady && (videoWaitOver || collectInstances(store.project, startAt, 0).filter((I) => I.active).every((I) => {
         const e = this.pool.get(I.key), m = mm.get(I.clip.mediaId);
         if (!e || !m) return true;
+        if (e.decoded) return true;
         if ((I.kind === 'video' && I.clip.reverse) || (I.kind === 'audio' && isRemapped(I.clip))) return true;
         const target = srcTimeAt(I.clip, I.t, m);
         return e.el.readyState >= 3 && !e.el.seeking && Math.abs(e.el.currentTime - target) < 0.06;
-      });
-      if (!ready && performance.now() - tStart < 2500) { this._wait = setTimeout(go, 15); return; }
-      this._t0 = store.playhead; this._n0 = performance.now();
+      }));
+      if ((!ready || this.audioCtx?.state === 'suspended') && performance.now() - tStart < 1500) { this._wait = setTimeout(go, 15); return; }
+      this.resetClock(store.playhead);
+      this.renderAt(store.playhead, this.rate > 0);
       this._raf = requestAnimationFrame(loop);
     };
     const loop = () => {
       if (!this.playing) return;
-      let t = this._t0 + ((performance.now() - this._n0) / 1000) * this.rate;
+      let t = this.clockTime();
       const endT = this.endTime();
       if (this.rate > 0 && t >= endT) {
-        if (this.loop) { this._t0 = this.startTime(); this._n0 = performance.now(); t = this._t0; }
+        if (this.loop) { this.resetDecoded(); this.resetClock(this.startTime()); t = this._t0; }
         else { store.setPlayhead(endT); this.pause(); return; }
       }
       if (this.rate < 0 && t <= 0) { store.setPlayhead(0); this.pause(); return; }
       store.playhead = Math.max(0, t);
-      store.emit('playhead', store.playhead);
+      this._advancing = true;
+      try { store.emit('playhead', store.playhead); } finally { this._advancing = false; }
       this.renderAt(store.playhead, this.rate > 0);
       this._raf = requestAnimationFrame(loop);
     };
@@ -492,7 +687,7 @@ export class Player {
     this.rate = 1;
     cancelAnimationFrame(this._raf);
     clearTimeout(this._wait);
-    for (const e of this.pool.values()) { e.el.pause(); this.stopBaked(e, true); }
+    for (const e of this.pool.values()) { e.el?.pause(); this.stopBaked(e, true); if (e.decoded) this.stopDecoded(e); }
     store.setPlayhead(store.playhead);
     store.emit('transport', false);
     this.requestRender();
